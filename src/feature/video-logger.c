@@ -145,7 +145,7 @@ void mVideoLoggerRendererInit(struct mVideoLogger* logger) {
 	logger->vram = anonymousMemoryMap(logger->vramSize);
 	logger->oam = anonymousMemoryMap(logger->oamSize);
 
-	logger->vramDirtyBitmap = calloc(_roundUp(logger->vramSize, 13), sizeof(uint32_t));
+	logger->vramDirtyBitmap = calloc(_roundUp(logger->vramSize, 13) + 1, sizeof(uint32_t));
 	logger->oamDirtyBitmap = calloc(_roundUp(logger->oamSize, 6), sizeof(uint32_t));
 
 	if (logger->init) {
@@ -167,7 +167,7 @@ void mVideoLoggerRendererDeinit(struct mVideoLogger* logger) {
 }
 
 void mVideoLoggerRendererReset(struct mVideoLogger* logger) {
-	memset(logger->vramDirtyBitmap, 0, sizeof(uint32_t) * _roundUp(logger->vramSize, 13));
+	memset(logger->vramDirtyBitmap, 0, sizeof(uint32_t) * (_roundUp(logger->vramSize, 13) + 1));
 	memset(logger->oamDirtyBitmap, 0, sizeof(uint32_t) * _roundUp(logger->oamSize, 6));
 
 	if (logger->reset) {
@@ -188,8 +188,11 @@ void mVideoLoggerRendererWriteVideoRegister(struct mVideoLogger* logger, uint32_
 void mVideoLoggerRendererWriteVRAM(struct mVideoLogger* logger, uint32_t address) {
 	if (!logger->dataContext && logger->vramSize > 0x4000) {
 		uint32_t chunk = address >> 8;
+		uint32_t word = chunk >> 5;
 		uint32_t bit = 1U << (chunk & 31);
-		logger->vramDirtyBitmap[chunk >> 5] |= bit;
+		size_t words = _roundUp(logger->vramSize, 13);
+		logger->vramDirtyBitmap[word] |= bit;
+		logger->vramDirtyBitmap[words] |= 1U << word;
 		return;
 	}
 	int bit = 1U << (address >> 12);
@@ -223,7 +226,14 @@ static void _flushVRAM(struct mVideoLogger* logger) {
 	size_t i;
 	if (!logger->dataContext && logger->vramSize > 0x4000) {
 		size_t words = _roundUp(logger->vramSize, 13);
-		for (i = 0; i < words; ++i) {
+		uint32_t summary = logger->vramDirtyBitmap[words];
+		if (!summary) {
+			return;
+		}
+		logger->vramDirtyBitmap[words] = 0;
+		while (summary) {
+			i = (size_t) __builtin_ctz(summary);
+			summary &= summary - 1;
 			uint32_t bitmap = logger->vramDirtyBitmap[i];
 			if (!bitmap) {
 				continue;

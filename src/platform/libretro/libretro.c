@@ -829,7 +829,7 @@ void retro_run(void) {
 					((1.0f - SAMPLES_PER_FRAME_MOVING_AVG_ALPHA) * audioSamplesPerFrameAvg);
 			size_t samplesToRead = (size_t)(audioSamplesPerFrameAvg);
 #ifdef __3DS__
-			unsigned decim = ctrGbaAudioDecim ? ctrGbaAudioDecim : 1;
+			unsigned decim = (core->platform(core) == mPLATFORM_GBA && ctrGbaAudioDecim) ? ctrGbaAudioDecim : 1;
 			size_t maxPerFrame = (size_t)(560 * decim);
 			if (samplesToRead > maxPerFrame) {
 				samplesToRead = maxPerFrame;
@@ -1282,10 +1282,13 @@ bool retro_load_game(const struct retro_game_info* game) {
 #endif
 
 	core->reset(core);
-#if defined(__3DS__) && defined(M_CORE_GBA)
+#if defined(__3DS__)
+	ctrGbaAudioDecim = 1;
+#ifdef M_CORE_GBA
 	if (core->platform(core) == mPLATFORM_GBA) {
 		_ctrUpdateGbaAudioRate(core->audioSampleRate(core));
 	}
+#endif
 #endif
 	_setupMaps(core);
 #ifdef __3DS__
@@ -1301,6 +1304,7 @@ void retro_unload_game(void) {
 	}
 #ifdef __3DS__
 	ctrGbaGyroSetEnabled(&ctrGyroState, false, false);
+	ctrGbaAudioDecim = 1;
 #endif
 	mCoreConfigDeinit(&core->config);
 	core->deinit(core);

@@ -442,7 +442,7 @@ void GBADMAService(struct GBA* gba, int number, struct GBADMA* info) {
 				}
 			}
 
-			if (srcPtr && dstPtr && maxBurst > 0) {
+			if (srcPtr && dstPtr && maxBurst > 0 && !((bSrc | bDst) & (width - 1))) {
 				uint32_t bytes = maxBurst * width;
 				if (info->sourceOffset == 0) {
 					if (width == 4) {
