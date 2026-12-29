@@ -115,6 +115,42 @@ void GBAVideoSoftwareRendererDrawBackgroundMode3(struct GBAVideoSoftwareRenderer
 
 	int outX;
 	uint32_t* pixel;
+	if (!background->mosaic && !objwinSlowPath && !variant && background->dx == 0x100 && background->dy == 0) {
+		int32_t sy0 = y;
+		if (sy0 < 0 || (sy0 >> 8) >= GBA_VIDEO_VERTICAL_PIXELS) {
+			return;
+		}
+		int32_t sx0 = x + 0x100;
+		int startX = renderer->start;
+		int endX = renderer->end;
+		if (sx0 < 0) {
+			int skip = (int) ((-sx0 + 0xFF) >> 8);
+			startX += skip;
+			sx0 += skip << 8;
+		}
+		int srcX = sx0 >> 8;
+		int avail = GBA_VIDEO_HORIZONTAL_PIXELS - srcX;
+		if (avail <= 0 || startX >= endX) {
+			return;
+		}
+		if (endX - startX > avail) {
+			endX = startX + avail;
+		}
+		const uint16_t* src = &renderer->d.vram[(sy0 >> 8) * GBA_VIDEO_HORIZONTAL_PIXELS + srcX];
+		pixel = &renderer->row[startX];
+		if (!(flags & FLAG_TARGET_2)) {
+			for (outX = startX; outX < endX; ++outX, ++pixel, ++src) {
+				uint32_t c = mColorFrom555(*src) | flags;
+				_compositeNoBlendNoObjwin(renderer, pixel, c, *pixel);
+			}
+		} else {
+			for (outX = startX; outX < endX; ++outX, ++pixel, ++src) {
+				uint32_t c = mColorFrom555(*src) | flags;
+				_compositeBlendNoObjwin(renderer, pixel, c, *pixel);
+			}
+		}
+		return;
+	}
 	for (outX = renderer->start, pixel = &renderer->row[outX]; outX < renderer->end; ++outX, ++pixel) {
 		BACKGROUND_BITMAP_ITERATE(GBA_VIDEO_HORIZONTAL_PIXELS, GBA_VIDEO_VERTICAL_PIXELS);
 
@@ -157,6 +193,52 @@ void GBAVideoSoftwareRendererDrawBackgroundMode4(struct GBAVideoSoftwareRenderer
 
 	int outX;
 	uint32_t* pixel;
+	if (!background->mosaic && !objwinSlowPath && background->dx == 0x100 && background->dy == 0) {
+		int32_t sy0 = y;
+		if (sy0 < 0 || (sy0 >> 8) >= GBA_VIDEO_VERTICAL_PIXELS) {
+			return;
+		}
+		int32_t sx0 = x + 0x100;
+		int startX = renderer->start;
+		int endX = renderer->end;
+		if (sx0 < 0) {
+			int skip = (int) ((-sx0 + 0xFF) >> 8);
+			startX += skip;
+			sx0 += skip << 8;
+		}
+		int srcX = sx0 >> 8;
+		int avail = GBA_VIDEO_HORIZONTAL_PIXELS - srcX;
+		if (avail <= 0 || startX >= endX) {
+			return;
+		}
+		if (endX - startX > avail) {
+			endX = startX + avail;
+		}
+		const uint8_t* src = &((const uint8_t*) renderer->d.vram)[offset + (sy0 >> 8) * GBA_VIDEO_HORIZONTAL_PIXELS + srcX];
+		pixel = &renderer->row[startX];
+		if (!(flags & FLAG_TARGET_2)) {
+			for (outX = startX; outX < endX; ++outX, ++pixel, ++src) {
+				uint8_t idx = *src;
+				if (idx) {
+					uint32_t current = *pixel;
+					if (IS_WRITABLE(current)) {
+						_compositeNoBlendNoObjwin(renderer, pixel, palette[idx] | flags, current);
+					}
+				}
+			}
+		} else {
+			for (outX = startX; outX < endX; ++outX, ++pixel, ++src) {
+				uint8_t idx = *src;
+				if (idx) {
+					uint32_t current = *pixel;
+					if (IS_WRITABLE(current)) {
+						_compositeBlendNoObjwin(renderer, pixel, palette[idx] | flags, current);
+					}
+				}
+			}
+		}
+		return;
+	}
 	for (outX = renderer->start, pixel = &renderer->row[outX]; outX < renderer->end; ++outX, ++pixel) {
 		BACKGROUND_BITMAP_ITERATE(GBA_VIDEO_HORIZONTAL_PIXELS, GBA_VIDEO_VERTICAL_PIXELS);
 
@@ -199,6 +281,42 @@ void GBAVideoSoftwareRendererDrawBackgroundMode5(struct GBAVideoSoftwareRenderer
 
 	int outX;
 	uint32_t* pixel;
+	if (!background->mosaic && !objwinSlowPath && !variant && background->dx == 0x100 && background->dy == 0) {
+		int32_t sy0 = y;
+		if (sy0 < 0 || (sy0 >> 8) >= 128) {
+			return;
+		}
+		int32_t sx0 = x + 0x100;
+		int startX = renderer->start;
+		int endX = renderer->end;
+		if (sx0 < 0) {
+			int skip = (int) ((-sx0 + 0xFF) >> 8);
+			startX += skip;
+			sx0 += skip << 8;
+		}
+		int srcX = sx0 >> 8;
+		int avail = 160 - srcX;
+		if (avail <= 0 || startX >= endX) {
+			return;
+		}
+		if (endX - startX > avail) {
+			endX = startX + avail;
+		}
+		const uint16_t* src = &renderer->d.vram[(offset >> 1) + (sy0 >> 8) * 160 + srcX];
+		pixel = &renderer->row[startX];
+		if (!(flags & FLAG_TARGET_2)) {
+			for (outX = startX; outX < endX; ++outX, ++pixel, ++src) {
+				uint32_t c = mColorFrom555(*src) | flags;
+				_compositeNoBlendNoObjwin(renderer, pixel, c, *pixel);
+			}
+		} else {
+			for (outX = startX; outX < endX; ++outX, ++pixel, ++src) {
+				uint32_t c = mColorFrom555(*src) | flags;
+				_compositeBlendNoObjwin(renderer, pixel, c, *pixel);
+			}
+		}
+		return;
+	}
 	for (outX = renderer->start, pixel = &renderer->row[outX]; outX < renderer->end; ++outX, ++pixel) {
 		BACKGROUND_BITMAP_ITERATE(160, 128);
 

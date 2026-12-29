@@ -125,18 +125,18 @@ struct ARMJitChainLink;
 
 struct ARMJitBlock {
 	uint32_t guestAddress;
+	uint16_t length;
 	uint8_t thumb;
 	uint8_t dead;
-	uint8_t ram;
-	uint16_t length;
-	uint32_t ramStart; // byte range in the combined EWRAM+IWRAM buffer (RAM blocks)
+	uint32_t ramStart; // 8-byte aligned pair with ramEnd to avoid page-crossing STRD
 	uint32_t ramEnd;
 	const uint8_t* hostCode;
 	const uint32_t* entry; // sets up r6, r9 and r10
 	const uint32_t* fastEntry; // for jumps that leave those right for this block
 	struct ARMJitBlock* nextInHash;
 	struct ARMJitChainLink* incoming;
-};
+	uint8_t ram;
+} __attribute__((aligned(8)));
 
 /* A patched branch from one block's exit straight into another block */
 struct ARMJitChainLink {
@@ -3024,8 +3024,12 @@ retry:
 #ifdef JITLOG
 	fprintf(stderr, "BLK %08X %d %u %u %u\n", address, thumb, i, (unsigned) (e->ptr - e->start), (unsigned) (e->otherPtr - jit->coldPtr));
 #endif
-	_flushCache(jit, e->start, (size_t) (e->ptr - e->start) * 4);
-	_flushCache(jit, jit->coldPtr, (size_t) (e->otherPtr - jit->coldPtr) * 4);
+	if (e->ptr > e->start) {
+		_flushCache(jit, e->start, (size_t) (e->ptr - e->start) * 4);
+	}
+	if (e->otherPtr > jit->coldPtr) {
+		_flushCache(jit, jit->coldPtr, (size_t) (e->otherPtr - jit->coldPtr) * 4);
+	}
 	jit->codePtr = e->ptr;
 	jit->coldPtr = e->otherPtr;
 
@@ -3096,9 +3100,9 @@ bool ARMJitInit(struct ARMCore* cpu, void* execMemory, size_t size, ARMJitCacheF
 		return false;
 	}
 	if (flush) {
-		flush(jit->mem, JIT_TRAMPOLINE_WORDS * 4);
+		flush(jit->mem, size);
 	} else {
-		__builtin___clear_cache((char*) jit->mem, (char*) (jit->mem + JIT_TRAMPOLINE_WORDS));
+		__builtin___clear_cache((char*) jit->mem, (char*) jit->mem + size);
 	}
 	jit->codeStart = jit->mem + JIT_TRAMPOLINE_WORDS;
 	jit->codePtr = jit->codeStart;

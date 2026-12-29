@@ -18,6 +18,162 @@
 
 #include <mgba-util/vector.h>
 
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+#include <3ds.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CTR_ASYNC_SYNC_MAX 0x40000
+
+static LightLock _ctrSyncLock;
+static CondVar _ctrSyncWorkCond;
+static CondVar _ctrSyncDoneCond;
+static Thread _ctrSyncThread = NULL;
+static bool _ctrSyncReady = false;
+static bool _ctrSyncFailed = false;
+static bool _ctrSyncShutdownFlag = false;
+
+static uint8_t* _ctrSyncPendingBuf = NULL;
+static size_t _ctrSyncPendingCap = 0;
+static uint8_t* _ctrSyncActiveBuf = NULL;
+static size_t _ctrSyncActiveCap = 0;
+
+static bool _ctrSyncHasPending = false;
+static int _ctrSyncPendingFd = -1;
+static size_t _ctrSyncPendingSize = 0;
+static off_t _ctrSyncPendingTrailOff = 0;
+static size_t _ctrSyncPendingTrailSize = 0;
+static uint8_t _ctrSyncPendingTrailBuf[64];
+
+static int _ctrSyncInFlightFd = -1;
+static size_t _ctrSyncActiveSize = 0;
+
+static bool _ctrWriteAll(int fd, const uint8_t* data, size_t size) {
+	size_t done = 0;
+	while (done < size) {
+		ssize_t w = write(fd, data + done, size - done);
+		if (w <= 0) {
+			return false;
+		}
+		done += (size_t) w;
+	}
+	return true;
+}
+
+static void _ctrSyncWorker(void* arg) {
+	UNUSED(arg);
+	LightLock_Lock(&_ctrSyncLock);
+	while (true) {
+		while (!_ctrSyncHasPending && !_ctrSyncShutdownFlag) {
+			CondVar_Wait(&_ctrSyncWorkCond, &_ctrSyncLock);
+		}
+		if (!_ctrSyncHasPending && _ctrSyncShutdownFlag) {
+			break;
+		}
+		uint8_t* tmpBuf = _ctrSyncActiveBuf;
+		size_t tmpCap = _ctrSyncActiveCap;
+		_ctrSyncActiveBuf = _ctrSyncPendingBuf;
+		_ctrSyncActiveCap = _ctrSyncPendingCap;
+		_ctrSyncPendingBuf = tmpBuf;
+		_ctrSyncPendingCap = tmpCap;
+
+		int fd = _ctrSyncPendingFd;
+		size_t size = _ctrSyncPendingSize;
+		off_t trailOff = _ctrSyncPendingTrailOff;
+		size_t trailSize = _ctrSyncPendingTrailSize;
+		uint8_t trailBuf[64];
+		if (trailSize) {
+			memcpy(trailBuf, _ctrSyncPendingTrailBuf, trailSize);
+		}
+		_ctrSyncHasPending = false;
+		_ctrSyncPendingFd = -1;
+		_ctrSyncPendingSize = 0;
+		_ctrSyncPendingTrailSize = 0;
+		_ctrSyncInFlightFd = fd;
+		_ctrSyncActiveSize = size;
+		LightLock_Unlock(&_ctrSyncLock);
+
+		off_t savedPos = lseek(fd, 0, SEEK_CUR);
+		lseek(fd, 0, SEEK_SET);
+		_ctrWriteAll(fd, _ctrSyncActiveBuf, size);
+		if (trailSize) {
+			lseek(fd, trailOff, SEEK_SET);
+			_ctrWriteAll(fd, trailBuf, trailSize);
+		}
+		if (savedPos >= 0) {
+			lseek(fd, savedPos, SEEK_SET);
+		}
+		fsync(fd);
+
+		LightLock_Lock(&_ctrSyncLock);
+		_ctrSyncInFlightFd = -1;
+		_ctrSyncActiveSize = 0;
+		CondVar_Broadcast(&_ctrSyncDoneCond);
+	}
+	LightLock_Unlock(&_ctrSyncLock);
+}
+
+static void _ctrSyncShutdown(void) {
+	if (!_ctrSyncReady || !_ctrSyncThread) {
+		return;
+	}
+	LightLock_Lock(&_ctrSyncLock);
+	_ctrSyncShutdownFlag = true;
+	CondVar_Signal(&_ctrSyncWorkCond);
+	LightLock_Unlock(&_ctrSyncLock);
+	threadJoin(_ctrSyncThread, U64_MAX);
+	threadFree(_ctrSyncThread);
+	_ctrSyncThread = NULL;
+	free(_ctrSyncPendingBuf);
+	free(_ctrSyncActiveBuf);
+	_ctrSyncPendingBuf = NULL;
+	_ctrSyncActiveBuf = NULL;
+	_ctrSyncPendingCap = 0;
+	_ctrSyncActiveCap = 0;
+}
+
+static bool _ctrSyncEnsure(void) {
+	if (_ctrSyncReady) {
+		return _ctrSyncThread != NULL;
+	}
+	if (_ctrSyncFailed) {
+		return false;
+	}
+	LightLock_Init(&_ctrSyncLock);
+	CondVar_Init(&_ctrSyncWorkCond);
+	CondVar_Init(&_ctrSyncDoneCond);
+	APT_SetAppCpuTimeLimit(20);
+	_ctrSyncThread = threadCreate(_ctrSyncWorker, NULL, 0x4000, 0x1F, 1, false);
+	if (!_ctrSyncThread) {
+		_ctrSyncThread = threadCreate(_ctrSyncWorker, NULL, 0x4000, 0x1F, -2, false);
+	}
+	if (!_ctrSyncThread) {
+		_ctrSyncFailed = true;
+		return false;
+	}
+	_ctrSyncReady = true;
+	atexit(_ctrSyncShutdown);
+	return true;
+}
+
+static void _ctrSyncDrainFdLocked(int fd) {
+	while ((_ctrSyncHasPending && (fd < 0 || _ctrSyncPendingFd == fd)) ||
+	       (_ctrSyncInFlightFd >= 0 && (fd < 0 || _ctrSyncInFlightFd == fd))) {
+		CondVar_Wait(&_ctrSyncDoneCond, &_ctrSyncLock);
+	}
+}
+
+static void _ctrSyncDrainFd(int fd) {
+	if (!_ctrSyncReady || !_ctrSyncThread) {
+		return;
+	}
+	LightLock_Lock(&_ctrSyncLock);
+	_ctrSyncDrainFdLocked(fd);
+	LightLock_Unlock(&_ctrSyncLock);
+}
+#endif
+
+
 #ifdef _WIN32
 struct HandleMappingTuple {
 	HANDLE handle;
@@ -35,6 +191,11 @@ struct VFileFD {
 	struct HandleMappingList handles;
 #elif !defined(_POSIX_MAPPED_FILES)
 	bool writable;
+#endif
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	off_t logicalPos;
+	ssize_t logicalSize;
+	bool hasLogicalPos;
 #endif
 };
 
@@ -95,12 +256,20 @@ struct VFile* VFileFromFD(int fd) {
 #elif !defined(_POSIX_MAPPED_FILES)
 	vfd->writable = false;
 #endif
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	vfd->logicalPos = 0;
+	vfd->logicalSize = stat.st_size;
+	vfd->hasLogicalPos = false;
+#endif
 
 	return &vfd->d;
 }
 
 bool _vfdClose(struct VFile* vf) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	_ctrSyncDrainFd(vfd->fd);
+#endif
 #ifdef _WIN32
 	size_t i;
 	for (i = 0; i < HandleMappingListSize(&vfd->handles); ++i) {
@@ -118,17 +287,71 @@ bool _vfdClose(struct VFile* vf) {
 
 off_t _vfdSeek(struct VFile* vf, off_t offset, int whence) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (_ctrSyncReady && _ctrSyncThread) {
+		LightLock_Lock(&_ctrSyncLock);
+		bool active = (_ctrSyncHasPending && _ctrSyncPendingFd == vfd->fd) || (_ctrSyncInFlightFd == vfd->fd);
+		if (active && whence == SEEK_SET) {
+			vfd->logicalPos = offset;
+			vfd->hasLogicalPos = true;
+			LightLock_Unlock(&_ctrSyncLock);
+			return offset;
+		}
+		_ctrSyncDrainFdLocked(vfd->fd);
+		LightLock_Unlock(&_ctrSyncLock);
+		vfd->hasLogicalPos = false;
+	}
+#endif
 	return lseek(vfd->fd, offset, whence);
 }
 
 ssize_t _vfdRead(struct VFile* vf, void* buffer, size_t size) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	_ctrSyncDrainFd(vfd->fd);
+	if (vfd->hasLogicalPos) {
+		lseek(vfd->fd, vfd->logicalPos, SEEK_SET);
+		vfd->hasLogicalPos = false;
+	}
+#endif
 	return read(vfd->fd, buffer, size);
 }
 
 ssize_t _vfdWrite(struct VFile* vf, const void* buffer, size_t size) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (_ctrSyncReady && _ctrSyncThread) {
+		LightLock_Lock(&_ctrSyncLock);
+		if (_ctrSyncHasPending && _ctrSyncPendingFd == vfd->fd && vfd->hasLogicalPos &&
+		    size <= sizeof(_ctrSyncPendingTrailBuf) && vfd->logicalPos >= (off_t) (_ctrSyncPendingSize & ~0xFFu)) {
+			memcpy(_ctrSyncPendingTrailBuf, buffer, size);
+			_ctrSyncPendingTrailOff = vfd->logicalPos;
+			_ctrSyncPendingTrailSize = size;
+			vfd->logicalPos += (off_t) size;
+			if (vfd->logicalPos > vfd->logicalSize) {
+				vfd->logicalSize = (ssize_t) vfd->logicalPos;
+			}
+			LightLock_Unlock(&_ctrSyncLock);
+			return (ssize_t) size;
+		}
+		_ctrSyncDrainFdLocked(vfd->fd);
+		LightLock_Unlock(&_ctrSyncLock);
+		if (vfd->hasLogicalPos) {
+			lseek(vfd->fd, vfd->logicalPos, SEEK_SET);
+			vfd->hasLogicalPos = false;
+		}
+	}
+	ssize_t written = write(vfd->fd, buffer, size);
+	if (written > 0) {
+		off_t end = lseek(vfd->fd, 0, SEEK_CUR);
+		if (end > vfd->logicalSize) {
+			vfd->logicalSize = (ssize_t) end;
+		}
+	}
+	return written;
+#else
 	return write(vfd->fd, buffer, size);
+#endif
 }
 
 #ifdef _POSIX_MAPPED_FILES
@@ -198,6 +421,43 @@ static void _vfdUnmap(struct VFile* vf, void* memory, size_t size) {
 #else
 static void* _vfdMap(struct VFile* vf, size_t size, int flags) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (!size) {
+		vfd->writable = false;
+		return NULL;
+	}
+	if (flags & MAP_WRITE) {
+		vfd->writable = true;
+	}
+	void* mem = anonymousMemoryMap(size);
+	if (!mem) {
+		return NULL;
+	}
+	if (_ctrSyncReady && _ctrSyncThread) {
+		LightLock_Lock(&_ctrSyncLock);
+		if (_ctrSyncHasPending && _ctrSyncPendingFd == vfd->fd && size <= _ctrSyncPendingSize) {
+			memcpy(mem, _ctrSyncPendingBuf, size);
+			LightLock_Unlock(&_ctrSyncLock);
+			return mem;
+		}
+		if (_ctrSyncInFlightFd == vfd->fd && _ctrSyncActiveBuf && size <= _ctrSyncActiveSize) {
+			memcpy(mem, _ctrSyncActiveBuf, size);
+			LightLock_Unlock(&_ctrSyncLock);
+			return mem;
+		}
+		_ctrSyncDrainFdLocked(vfd->fd);
+		LightLock_Unlock(&_ctrSyncLock);
+	}
+	if (vfd->hasLogicalPos) {
+		lseek(vfd->fd, vfd->logicalPos, SEEK_SET);
+		vfd->hasLogicalPos = false;
+	}
+	off_t pos = lseek(vfd->fd, 0, SEEK_CUR);
+	lseek(vfd->fd, 0, SEEK_SET);
+	read(vfd->fd, mem, size);
+	lseek(vfd->fd, pos, SEEK_SET);
+	return mem;
+#else
 	if (!size) {
 		vfd->writable = false;
 		return NULL;
@@ -215,10 +475,48 @@ static void* _vfdMap(struct VFile* vf, size_t size, int flags) {
 	read(vfd->fd, mem, size);
 	lseek(vfd->fd, pos, SEEK_SET);
 	return mem;
+#endif
 }
 
 static void _vfdUnmap(struct VFile* vf, void* memory, size_t size) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (vfd->writable && memory && size > 0 && size <= CTR_ASYNC_SYNC_MAX && _ctrSyncEnsure()) {
+		LightLock_Lock(&_ctrSyncLock);
+		while ((_ctrSyncHasPending && _ctrSyncPendingFd != vfd->fd) ||
+		       (_ctrSyncInFlightFd >= 0 && _ctrSyncInFlightFd != vfd->fd)) {
+			CondVar_Wait(&_ctrSyncDoneCond, &_ctrSyncLock);
+		}
+		if (_ctrSyncPendingCap < size) {
+			uint8_t* nb = realloc(_ctrSyncPendingBuf, size);
+			if (nb) {
+				_ctrSyncPendingBuf = nb;
+				_ctrSyncPendingCap = size;
+			}
+		}
+		if (_ctrSyncPendingCap >= size) {
+			memcpy(_ctrSyncPendingBuf, memory, size);
+			_ctrSyncPendingFd = vfd->fd;
+			_ctrSyncPendingSize = size;
+			_ctrSyncPendingTrailSize = 0;
+			_ctrSyncHasPending = true;
+			if (vfd->logicalSize < (ssize_t) size) {
+				vfd->logicalSize = (ssize_t) size;
+			}
+			CondVar_Signal(&_ctrSyncWorkCond);
+			LightLock_Unlock(&_ctrSyncLock);
+			mappedMemoryFree(memory, size);
+			return;
+		}
+		_ctrSyncDrainFdLocked(vfd->fd);
+		LightLock_Unlock(&_ctrSyncLock);
+	}
+	_ctrSyncDrainFd(vfd->fd);
+	if (vfd->hasLogicalPos) {
+		lseek(vfd->fd, vfd->logicalPos, SEEK_SET);
+		vfd->hasLogicalPos = false;
+	}
+#endif
 	if (vfd->writable) {
 		off_t pos = lseek(vfd->fd, 0, SEEK_CUR);
 		lseek(vfd->fd, 0, SEEK_SET);
@@ -231,15 +529,89 @@ static void _vfdUnmap(struct VFile* vf, void* memory, size_t size) {
 
 static void _vfdTruncate(struct VFile* vf, size_t size) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (size > 0 && size <= CTR_ASYNC_SYNC_MAX && (ssize_t) size >= vfd->logicalSize && _ctrSyncEnsure()) {
+		LightLock_Lock(&_ctrSyncLock);
+		while ((_ctrSyncHasPending && _ctrSyncPendingFd != vfd->fd) ||
+		       (_ctrSyncInFlightFd >= 0 && _ctrSyncInFlightFd != vfd->fd)) {
+			CondVar_Wait(&_ctrSyncDoneCond, &_ctrSyncLock);
+		}
+		if (_ctrSyncPendingCap < size) {
+			uint8_t* nb = realloc(_ctrSyncPendingBuf, size);
+			if (nb) {
+				_ctrSyncPendingBuf = nb;
+				_ctrSyncPendingCap = size;
+			}
+		}
+		if (_ctrSyncPendingCap >= size) {
+			size_t have = 0;
+			if (_ctrSyncHasPending && _ctrSyncPendingFd == vfd->fd) {
+				have = _ctrSyncPendingSize;
+			} else if (_ctrSyncInFlightFd == vfd->fd && _ctrSyncActiveBuf) {
+				have = _ctrSyncActiveSize < size ? _ctrSyncActiveSize : size;
+				if (have > 0) {
+					memcpy(_ctrSyncPendingBuf, _ctrSyncActiveBuf, have);
+				}
+			} else {
+				_ctrSyncDrainFdLocked(vfd->fd);
+				if (vfd->logicalSize > 0) {
+					size_t cur = (size_t) vfd->logicalSize;
+					if (cur > size) {
+						cur = size;
+					}
+					off_t pos = lseek(vfd->fd, 0, SEEK_CUR);
+					lseek(vfd->fd, 0, SEEK_SET);
+					ssize_t rd = read(vfd->fd, _ctrSyncPendingBuf, cur);
+					if (pos >= 0) {
+						lseek(vfd->fd, pos, SEEK_SET);
+					}
+					if (rd > 0) {
+						have = (size_t) rd;
+					}
+				}
+			}
+			if (have < size) {
+				memset(_ctrSyncPendingBuf + have, 0, size - have);
+			}
+			_ctrSyncPendingFd = vfd->fd;
+			_ctrSyncPendingSize = size;
+			_ctrSyncPendingTrailSize = 0;
+			_ctrSyncHasPending = true;
+			vfd->logicalSize = (ssize_t) size;
+			CondVar_Signal(&_ctrSyncWorkCond);
+			LightLock_Unlock(&_ctrSyncLock);
+			return;
+		}
+		_ctrSyncDrainFdLocked(vfd->fd);
+		LightLock_Unlock(&_ctrSyncLock);
+	}
+	_ctrSyncDrainFd(vfd->fd);
+	vfd->logicalSize = (ssize_t) size;
+#endif
 	ftruncate(vfd->fd, size);
 }
 
 static ssize_t _vfdSize(struct VFile* vf) {
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (_ctrSyncReady && _ctrSyncThread) {
+		LightLock_Lock(&_ctrSyncLock);
+		bool active = (_ctrSyncHasPending && _ctrSyncPendingFd == vfd->fd) || (_ctrSyncInFlightFd == vfd->fd);
+		if (active && vfd->logicalSize >= 0) {
+			ssize_t sz = vfd->logicalSize;
+			LightLock_Unlock(&_ctrSyncLock);
+			return sz;
+		}
+		LightLock_Unlock(&_ctrSyncLock);
+	}
+#endif
 	struct stat stat;
 	if (fstat(vfd->fd, &stat) < 0) {
 		return -1;
 	}
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	vfd->logicalSize = stat.st_size;
+#endif
 	return stat.st_size;
 }
 
@@ -247,6 +619,42 @@ static bool _vfdSync(struct VFile* vf, void* buffer, size_t size) {
 	UNUSED(buffer);
 	UNUSED(size);
 	struct VFileFD* vfd = (struct VFileFD*) vf;
+#if defined(__3DS__) && !defined(__LIBRETRO__)
+	if (buffer && size > 0 && size <= CTR_ASYNC_SYNC_MAX && _ctrSyncEnsure()) {
+		LightLock_Lock(&_ctrSyncLock);
+		while ((_ctrSyncHasPending && _ctrSyncPendingFd != vfd->fd) ||
+		       (_ctrSyncInFlightFd >= 0 && _ctrSyncInFlightFd != vfd->fd)) {
+			CondVar_Wait(&_ctrSyncDoneCond, &_ctrSyncLock);
+		}
+		if (_ctrSyncPendingCap < size) {
+			uint8_t* nb = realloc(_ctrSyncPendingBuf, size);
+			if (!nb) {
+				_ctrSyncDrainFdLocked(vfd->fd);
+				LightLock_Unlock(&_ctrSyncLock);
+				goto sync_fallback;
+			}
+			_ctrSyncPendingBuf = nb;
+			_ctrSyncPendingCap = size;
+		}
+		memcpy(_ctrSyncPendingBuf, buffer, size);
+		_ctrSyncPendingFd = vfd->fd;
+		_ctrSyncPendingSize = size;
+		_ctrSyncPendingTrailSize = 0;
+		_ctrSyncHasPending = true;
+		if (vfd->logicalSize < (ssize_t) size) {
+			vfd->logicalSize = (ssize_t) size;
+		}
+		CondVar_Signal(&_ctrSyncWorkCond);
+		LightLock_Unlock(&_ctrSyncLock);
+		return true;
+	}
+	_ctrSyncDrainFd(vfd->fd);
+	if (vfd->hasLogicalPos) {
+		lseek(vfd->fd, vfd->logicalPos, SEEK_SET);
+		vfd->hasLogicalPos = false;
+	}
+sync_fallback:
+#endif
 #ifndef _WIN32
 #ifdef HAVE_FUTIMENS
 	futimens(vfd->fd, NULL);

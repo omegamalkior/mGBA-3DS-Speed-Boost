@@ -232,14 +232,16 @@ static bool _parsePacket(struct mVideoLogger* logger, const struct mVideoLoggerD
 			proxyRenderer->backend->writeOAM(proxyRenderer->backend, item->address);
 		}
 		break;
-	case DIRTY_VRAM:
-		if (item->address <= GBA_SIZE_VRAM - 0x1000) {
-			logger->readData(logger, &logger->vram[item->address >> 1], 0x1000, true);
+	case DIRTY_VRAM: {
+		uint32_t size = item->value ? item->value : 0x1000;
+		if (size <= GBA_SIZE_VRAM && item->address <= GBA_SIZE_VRAM - size) {
+			logger->readData(logger, &logger->vram[item->address >> 1], size, true);
 			proxyRenderer->backend->writeVRAM(proxyRenderer->backend, item->address);
 		} else {
-			logger->readData(logger, NULL, 0x1000, true);
+			logger->readData(logger, NULL, size, true);
 		}
 		break;
+	}
 	case DIRTY_SCANLINE:
 		_copyExtraState(proxyRenderer);
 		if (item->address < GBA_VIDEO_VERTICAL_PIXELS) {

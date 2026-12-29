@@ -70,6 +70,28 @@ static struct mCore* core;
 #ifdef __3DS__
 #include <3ds.h>
 #include "../3ds/gba-gyro-3ds.h"
+#ifndef DISABLE_THREADING
+#include <mgba-util/threading.h>
+static bool _ctrCore2Probed = false;
+static bool _ctrHasCore2 = false;
+static THREAD_ENTRY _ctrCore2Test(void* context) {
+	UNUSED(context);
+	THREAD_EXIT(0);
+}
+static bool _ctrCheckCore2(void) {
+	if (!_ctrCore2Probed) {
+		_ctrCore2Probed = true;
+		bool isNew3DS = false;
+		APT_CheckNew3DS(&isNew3DS);
+		Thread t;
+		if (isNew3DS && ThreadCreate(&t, _ctrCore2Test, NULL) == 0) {
+			_ctrHasCore2 = true;
+			ThreadJoin(&t);
+		}
+	}
+	return _ctrHasCore2;
+}
+#endif
 static struct CtrGbaGyroState ctrGyroState = {
 	.dpsPerLsb = 1.0f / 14.375f,
 	.cachedAdc12 = GBA_GYRO_CENTER_ADC,
@@ -107,6 +129,29 @@ static void _freeOutputBuffer(void) {
 static int16_t *audioSampleBuffer = NULL;
 static size_t audioSampleBufferSize;
 static float audioSamplesPerFrameAvg;
+#ifdef __3DS__
+static unsigned ctrGbaAudioDecim = 1;
+static unsigned _ctrUpdateGbaAudioRate(unsigned rate) {
+	unsigned factor = 1;
+	if (rate >= 65536) {
+		factor = rate / 32768;
+		if (factor < 4) factor = 2;
+		else if (factor < 8) factor = 4;
+		else factor = 8;
+	}
+	ctrGbaAudioDecim = factor;
+	if (core && core->platform(core) == mPLATFORM_GBA) {
+		float nominal = (float)(32768u * factor) * (float)core->frameCycles(core) / (float)core->frequency(core);
+		size_t internalSize = (size_t)nominal * 2;
+		if (internalSize > 0x4000) {
+			internalSize = 0x4000;
+		}
+		core->setAudioBufferSize(core, internalSize);
+		audioSamplesPerFrameAvg = nominal;
+	}
+	return factor;
+}
+#endif
 static void* data;
 static size_t dataSize;
 static void* savedata;
@@ -375,8 +420,17 @@ static void _reloadSettings(void) {
 #endif
 
 #ifdef ENABLE_DEFERRED_VIDEO
+#if defined(__3DS__) && !defined(DISABLE_THREADING)
+	if (_ctrCheckCore2()) {
+		mCoreConfigSetDefaultIntValue(&core->config, "threadedVideo", 1);
+		mCoreConfigSetDefaultIntValue(&core->config, "threadedVideo.flushScanline", -1);
+	} else {
+		mCoreConfigSetDefaultIntValue(&core->config, "threadedVideo", 2);
+	}
+#else
 	// Render each frame in one go when it ends (see deferred-proxy.h)
 	mCoreConfigSetDefaultIntValue(&core->config, "threadedVideo", 2);
+#endif
 #endif
 
 	mCoreConfigLoadDefaults(&core->config, &opts);
@@ -476,7 +530,14 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	info->geometry.max_height = height;
 
 	info->timing.fps = core->frequency(core) / (float) core->frameCycles(core);
-	info->timing.sample_rate = core->audioSampleRate(core);
+#if defined(__3DS__) && defined(M_CORE_GBA)
+	if (core->platform(core) == mPLATFORM_GBA) {
+		info->timing.sample_rate = 32768;
+	} else
+#endif
+	{
+		info->timing.sample_rate = core->audioSampleRate(core);
+	}
 }
 
 void retro_init(void) {
@@ -767,6 +828,20 @@ void retro_run(void) {
 			audioSamplesPerFrameAvg = (SAMPLES_PER_FRAME_MOVING_AVG_ALPHA * (float)samplesAvail) +
 					((1.0f - SAMPLES_PER_FRAME_MOVING_AVG_ALPHA) * audioSamplesPerFrameAvg);
 			size_t samplesToRead = (size_t)(audioSamplesPerFrameAvg);
+#ifdef __3DS__
+			unsigned decim = ctrGbaAudioDecim ? ctrGbaAudioDecim : 1;
+			size_t maxPerFrame = (size_t)(560 * decim);
+			if (samplesToRead > maxPerFrame) {
+				samplesToRead = maxPerFrame;
+				audioSamplesPerFrameAvg = (float)(549 * decim);
+			}
+			if (decim > 1) {
+				samplesToRead &= ~(size_t)(decim - 1);
+				if (!samplesToRead && (size_t)samplesAvail >= decim) {
+					samplesToRead = decim;
+				}
+			}
+#endif
 			/* Resize audio output buffer, if required */
 			if (audioSampleBufferSize < (samplesToRead * 2)) {
 				audioSampleBufferSize = (samplesToRead * 2);
@@ -774,10 +849,39 @@ void retro_run(void) {
 			}
 			int produced = mAudioBufferRead(buffer, audioSampleBuffer, samplesToRead);
 			if (produced > 0) {
-				if (audioLowPassEnabled) {
-					_audioLowPassFilter(audioSampleBuffer, produced);
+#ifdef __3DS__
+				if (decim > 1) {
+					int outSamples = produced / (int)decim;
+					int s;
+					if (decim == 2) {
+						for (s = 0; s < outSamples; ++s) {
+							int32_t l = (int32_t)audioSampleBuffer[s * 4 + 0] + (int32_t)audioSampleBuffer[s * 4 + 2];
+							int32_t r = (int32_t)audioSampleBuffer[s * 4 + 1] + (int32_t)audioSampleBuffer[s * 4 + 3];
+							audioSampleBuffer[s * 2 + 0] = (int16_t)(l >> 1);
+							audioSampleBuffer[s * 2 + 1] = (int16_t)(r >> 1);
+						}
+					} else {
+						unsigned shift = decim == 4 ? 2 : 3;
+						for (s = 0; s < outSamples; ++s) {
+							int32_t l = 0, r = 0;
+							unsigned k;
+							for (k = 0; k < decim; ++k) {
+								l += audioSampleBuffer[(s * decim + k) * 2 + 0];
+								r += audioSampleBuffer[(s * decim + k) * 2 + 1];
+							}
+							audioSampleBuffer[s * 2 + 0] = (int16_t)(l >> shift);
+							audioSampleBuffer[s * 2 + 1] = (int16_t)(r >> shift);
+						}
+					}
+					produced = outSamples;
 				}
-				audioCallback(audioSampleBuffer, (size_t)produced);
+#endif
+				if (produced > 0) {
+					if (audioLowPassEnabled) {
+						_audioLowPassFilter(audioSampleBuffer, produced);
+					}
+					audioCallback(audioSampleBuffer, (size_t)produced);
+				}
 			}
 		}
 	}
@@ -1178,6 +1282,11 @@ bool retro_load_game(const struct retro_game_info* game) {
 #endif
 
 	core->reset(core);
+#if defined(__3DS__) && defined(M_CORE_GBA)
+	if (core->platform(core) == mPLATFORM_GBA) {
+		_ctrUpdateGbaAudioRate(core->audioSampleRate(core));
+	}
+#endif
 	_setupMaps(core);
 #ifdef __3DS__
 	_update3DSGyroSettings();
@@ -1393,6 +1502,11 @@ void GBARetroLog(struct mLogger* logger, int category, enum mLogLevel level, con
 	if (!logCallback) {
 		return;
 	}
+#ifdef __3DS__
+	if (!(level & (mLOG_FATAL | mLOG_ERROR | mLOG_WARN))) {
+		return;
+	}
+#endif
 
 	enum retro_log_level retroLevel = RETRO_LOG_INFO;
 	switch (level) {
@@ -1447,6 +1561,12 @@ static void _postAudioBuffer(struct mAVStream* stream, struct mAudioBuffer* buff
 
 static void _audioRateChanged(struct mAVStream* stream, unsigned rate) {
 	UNUSED(stream);
+#if defined(__3DS__) && defined(M_CORE_GBA)
+	if (core && core->platform(core) == mPLATFORM_GBA) {
+		_ctrUpdateGbaAudioRate(rate);
+		return;
+	}
+#endif
 	struct retro_system_av_info info;
 	retro_get_system_av_info(&info);
 	environCallback(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);

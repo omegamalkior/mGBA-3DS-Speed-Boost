@@ -47,7 +47,7 @@ void mVideoThreadProxyInit(struct mVideoLogger* logger) {
 	ConditionInit(&proxyRenderer->fromThreadCond);
 	ConditionInit(&proxyRenderer->toThreadCond);
 	MutexInit(&proxyRenderer->mutex);
-	RingFIFOInit(&proxyRenderer->dirtyQueue, 0x40000);
+	RingFIFOInit(&proxyRenderer->dirtyQueue, 0x80000);
 
 	proxyRenderer->threadState = PROXY_THREAD_IDLE;
 	ThreadCreate(&proxyRenderer->thread, _proxyThread, proxyRenderer);
@@ -172,7 +172,7 @@ static void _unlock(struct mVideoLogger* logger) {
 
 static void _wake(struct mVideoLogger* logger, int y) {
 	struct mVideoThreadProxy* proxyRenderer = (struct mVideoThreadProxy*) logger;
-	if ((y & 15) == 15) {
+	if ((y & 3) == 3) {
 		ConditionWake(&proxyRenderer->toThreadCond);
 	}
 }

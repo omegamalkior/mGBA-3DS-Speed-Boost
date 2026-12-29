@@ -6,6 +6,8 @@
 #include <mgba/internal/gba/dma.h>
 
 #include <mgba/internal/arm/macros.h>
+#include <mgba/internal/arm/jit.h>
+#include <string.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
 #include <mgba/internal/gba/serialize.h>
@@ -333,6 +335,217 @@ void GBADMAService(struct GBA* gba, int number, struct GBADMA* info) {
 		}
 	}
 	--info->nextCount;
+
+	/* Cycle-exact DMA burst: while CPU is blocked and no other event or DMA channel
+	 * can fire, execute contiguous safe words in a tight loop instead of stepping one
+	 * word at a time through mTimingTick / GBADMAUpdate. */
+	if (info->nextCount > 1 && info->cycles >= 0 &&
+	    (info->sourceOffset == 0 || info->sourceOffset == (int32_t) width) &&
+	    info->destOffset == (int32_t) width) {
+		bool otherActive = false;
+		int ch;
+		for (ch = 0; ch < 4; ++ch) {
+			if (ch != number && GBADMARegisterIsEnable(memory->dma[ch].reg) && memory->dma[ch].nextCount) {
+				otherActive = true;
+				break;
+			}
+		}
+		int32_t stepCycles = 2 + info->cycles;
+		int32_t maxCycles = INT_MAX;
+		if (gba->timing.root) {
+			maxCycles = (int32_t) (gba->timing.root->when - info->when) - 1;
+		}
+		if (!otherActive && maxCycles >= stepCycles) {
+			uint32_t maxBurst = info->nextCount - 1;
+			uint32_t byTime = (uint32_t) (maxCycles / stepCycles);
+			if (byTime < maxBurst) {
+				maxBurst = byTime;
+			}
+			uint32_t bSrc = info->nextSource;
+			uint32_t bDst = info->nextDest;
+			uint32_t bSReg = bSrc >> BASE_OFFSET;
+			uint32_t bDReg = bDst >> BASE_OFFSET;
+			const uint8_t* srcPtr = NULL;
+			uint8_t* dstPtr = NULL;
+			uint32_t dstOff = 0;
+
+			if (bSReg == GBA_REGION_EWRAM) {
+				uint32_t off = bSrc & (GBA_SIZE_EWRAM - 1);
+				srcPtr = (const uint8_t*) memory->wram + off;
+				if (info->sourceOffset > 0) {
+					uint32_t lim = (GBA_SIZE_EWRAM - off) / width;
+					uint32_t rlim = (0x00FFFFFFu - (bSrc & 0x00FFFFFFu)) / width;
+					if (rlim < lim) lim = rlim;
+					if (lim < maxBurst) maxBurst = lim;
+				}
+			} else if (bSReg == GBA_REGION_IWRAM) {
+				uint32_t off = bSrc & (GBA_SIZE_IWRAM - 1);
+				srcPtr = (const uint8_t*) memory->iwram + off;
+				if (info->sourceOffset > 0) {
+					uint32_t lim = (GBA_SIZE_IWRAM - off) / width;
+					uint32_t rlim = (0x00FFFFFFu - (bSrc & 0x00FFFFFFu)) / width;
+					if (rlim < lim) lim = rlim;
+					if (lim < maxBurst) maxBurst = lim;
+				}
+			} else if (bSReg >= GBA_REGION_ROM0 && bSReg <= GBA_REGION_ROM2_EX &&
+			           !(bSReg == GBA_REGION_ROM2_EX && width == 2) && !memory->unl.type) {
+				uint32_t off = bSrc & 0x01FFFFFFu;
+				if (off >= 0x100 && off < memory->romSize) {
+					srcPtr = (const uint8_t*) memory->rom + off;
+					if (info->sourceOffset > 0) {
+						uint32_t lim = (memory->romSize - off) / width;
+						uint32_t rlim = (0x00FFFFFFu - (bSrc & 0x00FFFFFFu)) / width;
+						if (rlim < lim) lim = rlim;
+						if (lim < maxBurst) maxBurst = lim;
+					}
+				}
+			}
+
+			if (srcPtr && maxBurst > 0) {
+				if (bDReg == GBA_REGION_EWRAM) {
+					dstOff = bDst & (GBA_SIZE_EWRAM - 1);
+					dstPtr = (uint8_t*) memory->wram + dstOff;
+					uint32_t lim = (GBA_SIZE_EWRAM - dstOff) / width;
+					uint32_t rlim = (0x00FFFFFFu - (bDst & 0x00FFFFFFu)) / width;
+					if (rlim < lim) lim = rlim;
+					if (lim < maxBurst) maxBurst = lim;
+				} else if (bDReg == GBA_REGION_IWRAM) {
+					dstOff = bDst & (GBA_SIZE_IWRAM - 1);
+					dstPtr = (uint8_t*) memory->iwram + dstOff;
+					uint32_t lim = (GBA_SIZE_IWRAM - dstOff) / width;
+					uint32_t rlim = (0x00FFFFFFu - (bDst & 0x00FFFFFFu)) / width;
+					if (rlim < lim) lim = rlim;
+					if (lim < maxBurst) maxBurst = lim;
+				} else if (bDReg == GBA_REGION_VRAM && !gba->video.renderer->cache) {
+					dstOff = bDst & 0x0001FFFFu;
+					if (dstOff < GBA_SIZE_VRAM) {
+						dstPtr = (uint8_t*) gba->video.vram + dstOff;
+						uint32_t lim = (GBA_SIZE_VRAM - dstOff) / width;
+						uint32_t rlim = (0x00FFFFFFu - (bDst & 0x00FFFFFFu)) / width;
+						if (rlim < lim) lim = rlim;
+						if (lim < maxBurst) maxBurst = lim;
+					}
+				} else if (bDReg == GBA_REGION_PALETTE_RAM) {
+					dstOff = bDst & (GBA_SIZE_PALETTE_RAM - 1);
+					dstPtr = (uint8_t*) gba->video.palette + dstOff;
+					uint32_t lim = (GBA_SIZE_PALETTE_RAM - dstOff) / width;
+					uint32_t rlim = (0x00FFFFFFu - (bDst & 0x00FFFFFFu)) / width;
+					if (rlim < lim) lim = rlim;
+					if (lim < maxBurst) maxBurst = lim;
+				} else if (bDReg == GBA_REGION_OAM) {
+					dstOff = bDst & (GBA_SIZE_OAM - 1);
+					dstPtr = (uint8_t*) gba->video.oam.raw + dstOff;
+					uint32_t lim = (GBA_SIZE_OAM - dstOff) / width;
+					uint32_t rlim = (0x00FFFFFFu - (bDst & 0x00FFFFFFu)) / width;
+					if (rlim < lim) lim = rlim;
+					if (lim < maxBurst) maxBurst = lim;
+				}
+			}
+
+			if (srcPtr && dstPtr && maxBurst > 0) {
+				uint32_t bytes = maxBurst * width;
+				if (info->sourceOffset == 0) {
+					if (width == 4) {
+						uint32_t v;
+						LOAD_32(v, 0, srcPtr);
+						uint32_t* dp = (uint32_t*) dstPtr;
+						uint32_t k;
+						for (k = 0; k < maxBurst; ++k) {
+							dp[k] = v;
+						}
+						info->latch = v;
+						gba->bus = v;
+					} else {
+						uint16_t v;
+						LOAD_16(v, 0, srcPtr);
+						uint16_t* dp = (uint16_t*) dstPtr;
+						uint32_t k = 0;
+						if (((uintptr_t) dp & 2) && k < maxBurst) {
+							dp[k++] = v;
+						}
+						uint32_t v32 = (uint32_t) v | ((uint32_t) v << 16);
+						uint32_t* dp32 = (uint32_t*) &dp[k];
+						uint32_t pairs = (maxBurst - k) >> 1;
+						uint32_t p;
+						for (p = 0; p < pairs; ++p) {
+							dp32[p] = v32;
+						}
+						k += pairs << 1;
+						if (k < maxBurst) {
+							dp[k] = v;
+						}
+						info->latch = v32;
+						gba->bus = v32;
+					}
+				} else {
+					bool overlap = (bSReg == bDReg) && (dstPtr < srcPtr + bytes) && (srcPtr < dstPtr + bytes);
+					if (!overlap) {
+						memcpy(dstPtr, srcPtr, bytes);
+					} else if (width == 4) {
+						const uint32_t* sp = (const uint32_t*) srcPtr;
+						uint32_t* dp = (uint32_t*) dstPtr;
+						uint32_t k;
+						for (k = 0; k < maxBurst; ++k) {
+							dp[k] = sp[k];
+						}
+					} else {
+						const uint16_t* sp = (const uint16_t*) srcPtr;
+						uint16_t* dp = (uint16_t*) dstPtr;
+						uint32_t k;
+						for (k = 0; k < maxBurst; ++k) {
+							dp[k] = sp[k];
+						}
+					}
+					if (width == 4) {
+						uint32_t last;
+						LOAD_32(last, bytes - 4, dstPtr);
+						info->latch = last;
+						gba->bus = last;
+					} else {
+						uint16_t last;
+						LOAD_16(last, bytes - 2, dstPtr);
+						info->latch = (uint32_t) last | ((uint32_t) last << 16);
+						gba->bus = info->latch;
+					}
+				}
+
+				if (bDReg == GBA_REGION_EWRAM) {
+					if (UNLIKELY(cpu->jitCodePages != NULL)) {
+						ARMJitInvalidateRange(cpu, dstOff, dstOff + bytes);
+					}
+				} else if (bDReg == GBA_REGION_IWRAM) {
+					if (UNLIKELY(cpu->jitCodePages != NULL)) {
+						ARMJitInvalidateRange(cpu, ARM_JIT_EWRAM_SIZE + dstOff, ARM_JIT_EWRAM_SIZE + dstOff + bytes);
+					}
+				} else if (bDReg == GBA_REGION_VRAM) {
+					uint32_t endOff = dstOff + bytes;
+					uint32_t a;
+					for (a = dstOff & ~0xFFu; a < endOff; a += 0x100) {
+						gba->video.renderer->writeVRAM(gba->video.renderer, a);
+					}
+				} else if (bDReg == GBA_REGION_PALETTE_RAM) {
+					uint32_t endOff = dstOff + bytes;
+					uint32_t a;
+					for (a = dstOff; a < endOff; a += 2) {
+						uint16_t pv;
+						LOAD_16(pv, a, gba->video.palette);
+						gba->video.renderer->writePalette(gba->video.renderer, a, pv);
+					}
+				} else if (bDReg == GBA_REGION_OAM) {
+					uint32_t endOff = dstOff + bytes;
+					uint32_t a;
+					for (a = dstOff; a < endOff; a += 2) {
+						gba->video.renderer->writeOAM(gba->video.renderer, a >> 1);
+					}
+				}
+
+				info->nextSource += (uint32_t) (info->sourceOffset * (int32_t) maxBurst);
+				info->nextDest += bytes;
+				info->nextCount -= maxBurst;
+				info->when += (int32_t) maxBurst * stepCycles;
+			}
+		}
+	}
 
 	gba->performingDMA = 0;
 	cpu->memory.accessSource = oldAccess;
