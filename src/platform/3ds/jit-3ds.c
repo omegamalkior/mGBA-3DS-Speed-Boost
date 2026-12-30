@@ -87,6 +87,9 @@ static const char* _status = "Not started";
 unsigned ctrJitFlushCount = 0;
 size_t ctrJitCacheSize(void) { return _execSize; }
 static void _flush(void* start, size_t size) {
+	if (!size) {
+		return;
+	}
 	++ctrJitFlushCount;
 	if (_emulator) {
 		// Emulators translate guest code themselves; just tell them it changed
@@ -150,11 +153,13 @@ static bool _initMemory(void) {
 	// Map the buffer a second time with execute permission, just below 32 MiB
 	// (the same place gpSP uses), as long as that is clear of our own image.
 	uint32_t target = 0x02000000 - _execSize;
+	bool mappedAlias = false;
 	Result res = -1;
 	if ((uint32_t) __end__ + 0x100000 <= target) {
 		res = svcControlProcessMemory(self, target, (u32) _backing, _execSize, MEMOP_MAP, MEMPERM_READ | MEMPERM_WRITE | MEMPERM_EXECUTE);
 		if (R_SUCCEEDED(res)) {
 			_exec = (void*) target;
+			mappedAlias = true;
 		}
 	}
 	if (R_FAILED(res)) {
@@ -164,7 +169,6 @@ static bool _initMemory(void) {
 			_exec = _backing;
 		}
 	}
-	svcCloseHandle(self);
 
 	if (_exec) {
 		// Some environments (e.g. emulators) don't implement the call but don't
@@ -174,9 +178,13 @@ static bool _initMemory(void) {
 		if (R_FAILED(svcQueryMemory(&info, &page, (u32) _exec)) || !(info.perm & MEMPERM_EXECUTE) ||
 		    !(info.perm & MEMPERM_WRITE) || info.base_addr > (u32) _exec ||
 		    info.base_addr + info.size < (u32) _exec + _execSize) {
+			if (mappedAlias) {
+				svcControlProcessMemory(self, (u32) _exec, (u32) _backing, _execSize, MEMOP_UNMAP, 0);
+			}
 			_exec = NULL;
 		}
 	}
+	svcCloseHandle(self);
 	if (!_exec) {
 		_status = "System refused executable memory";
 		free(_backing);

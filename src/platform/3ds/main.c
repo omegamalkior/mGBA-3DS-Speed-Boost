@@ -195,7 +195,6 @@ static void _cleanup(void) {
 	}
 
 	camExit();
-	ndspExit();
 	ptmuExit();
 	mcuHwcExit();
 }
@@ -437,8 +436,16 @@ static void _gameLoaded(struct mGUIRunner* runner) {
 			sampleRate = 32768;
 		}
 		fpsRatio = mCoreCalculateFramerateRatio(runner->core, 16756991. / 280095.);
+		ndspChnWaveBufClear(0);
 		ndspChnSetRate(0, sampleRate * fpsRatio);
-		memset(audioLeft, 0, AUDIO_SAMPLE_BUFFER * 2 * sizeof(int16_t));
+		size_t audioBytes = AUDIO_SAMPLES * DSP_BUFFERS * 2 * sizeof(int16_t);
+		memset(audioLeft, 0, audioBytes);
+		DSP_FlushDataCache(audioLeft, audioBytes);
+		bufferId = 0;
+		int i;
+		for (i = 0; i < DSP_BUFFERS; ++i) {
+			dspBuffer[i].status = NDSP_WBUF_FREE;
+		}
 	}
 	unsigned mode;
 	if (mCoreConfigGetUIntValue(&runner->config, "screenMode", &mode) && mode < SM_MAX) {
