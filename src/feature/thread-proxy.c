@@ -49,6 +49,7 @@ void mVideoThreadProxyInit(struct mVideoLogger* logger) {
 	MutexInit(&proxyRenderer->mutex);
 	RingFIFOInit(&proxyRenderer->dirtyQueue, 0x80000);
 
+	memset(&proxyRenderer->thread, 0, sizeof(proxyRenderer->thread));
 	proxyRenderer->threadState = PROXY_THREAD_IDLE;
 	if (ThreadCreate(&proxyRenderer->thread, _proxyThread, proxyRenderer) != 0) {
 		proxyRenderer->threadState = PROXY_THREAD_STOPPED;
@@ -97,6 +98,11 @@ void _proxyThreadRecover(struct mVideoThreadProxy* proxyRenderer) {
 		return;
 	}
 	RingFIFOClear(&proxyRenderer->dirtyQueue);
+	if (!proxyRenderer->d.block) {
+		/* Initial ThreadCreate failed; never join NULL or retry endlessly */
+		MutexUnlock(&proxyRenderer->mutex);
+		return;
+	}
 	MutexUnlock(&proxyRenderer->mutex);
 	ThreadJoin(&proxyRenderer->thread);
 	proxyRenderer->threadState = PROXY_THREAD_IDLE;
@@ -143,10 +149,18 @@ static bool _readData(struct mVideoLogger* logger, void* data, size_t length, bo
 static void _postEvent(struct mVideoLogger* logger, enum mVideoLoggerEvent event) {
 	struct mVideoThreadProxy* proxyRenderer = (struct mVideoThreadProxy*) logger;
 	MutexLock(&proxyRenderer->mutex);
+	if (proxyRenderer->threadState == PROXY_THREAD_STOPPED) {
+		proxyRenderer->event = 0;
+		MutexUnlock(&proxyRenderer->mutex);
+		return;
+	}
 	proxyRenderer->event = event;
-	while (proxyRenderer->event) {
+	while (proxyRenderer->event && proxyRenderer->threadState != PROXY_THREAD_STOPPED) {
 		ConditionWake(&proxyRenderer->toThreadCond);
 		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
+	}
+	if (proxyRenderer->threadState == PROXY_THREAD_STOPPED) {
+		proxyRenderer->event = 0;
 	}
 	MutexUnlock(&proxyRenderer->mutex);
 }
@@ -165,6 +179,10 @@ static void _wait(struct mVideoLogger* logger) {
 	}
 	MutexLock(&proxyRenderer->mutex);
 	while (RingFIFOSize(&proxyRenderer->dirtyQueue)) {
+		if (proxyRenderer->threadState == PROXY_THREAD_STOPPED) {
+			RingFIFOClear(&proxyRenderer->dirtyQueue);
+			break;
+		}
 		ConditionWake(&proxyRenderer->toThreadCond);
 		ConditionWait(&proxyRenderer->fromThreadCond, &proxyRenderer->mutex);
 	}

@@ -75,8 +75,12 @@ static inline int ThreadCreate(Thread* thread, ThreadEntry entry, void* context)
 }
 
 static inline int ThreadJoin(Thread* thread) {
+	if (!thread || !*thread) {
+		return 1;
+	}
 	Result res = threadJoin(*thread, U64_MAX);
 	threadFree(*thread);
+	*thread = NULL;
 	return res;
 }
 
