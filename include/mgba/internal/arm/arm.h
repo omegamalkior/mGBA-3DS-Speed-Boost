@@ -219,6 +219,7 @@ void ARMRun(struct ARMCore* cpu);
 void ARMRunLoop(struct ARMCore* cpu);
 void ARMRunFake(struct ARMCore* cpu, uint32_t opcode);
 void ARMStepOne(struct ARMCore* cpu);
+unsigned ARMStepBurst(struct ARMCore* cpu, unsigned maxSteps);
 
 CXX_GUARD_END
 

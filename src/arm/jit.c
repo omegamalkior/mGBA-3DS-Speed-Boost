@@ -81,7 +81,10 @@ static void _dbgDump(void) {
 #define JIT_FAST_BITS 10
 #define JIT_FAST_SIZE (1 << JIT_FAST_BITS)
 #define JIT_HOT_PERCENT 50
-#define JIT_SMC_PAGE_LIMIT 48
+#define JIT_SMC_PAGE_LIMIT 16
+#define JIT_SMC_DECAY_FRAMES 60
+#define JIT_SMC_REPROBE_FRAMES 600
+#define JIT_SMC_BURST_STEPS 256
 
 enum {
 	R0 = 0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, RSP, RLR, RPC
@@ -186,9 +189,12 @@ struct ARMJit {
 	size_t nLinks;
 	struct ARMJitPageLink* pageHead[ARM_JIT_RAM_PAGES];
 	uint8_t pages[ARM_JIT_RAM_PAGES];
-	uint16_t pageInvals[ARM_JIT_RAM_PAGES];
+	uint8_t pageInvals[ARM_JIT_RAM_PAGES];
 	uint32_t lastFrameCounter;
+	uint8_t smcDecayFrames;
+	uint8_t smcReprobeTicks;
 	bool smcDirty;
+	bool smcBurst;
 	struct ARMJitChainLink* chainLinks;
 	size_t nChainLinks;
 
@@ -2763,6 +2769,15 @@ static struct ARMJitBlock* _compile(struct ARMJit* jit, struct ARMCore* cpu, uin
 		maxInsns = (0x1000000 - (address & 0xFFFFFF)) / width - 2;
 	}
 
+	int32_t ramStart = _ramOffset(address);
+	if (ramStart >= 0) {
+		unsigned firstPage = (unsigned) ramStart >> ARM_JIT_PAGE_SHIFT;
+		if (firstPage < ARM_JIT_RAM_PAGES && jit->pageInvals[firstPage] >= JIT_SMC_PAGE_LIMIT) {
+			jit->smcBurst = true;
+			return NULL;
+		}
+	}
+
 	if (jit->nBlocks >= JIT_MAX_BLOCKS || (size_t) (jit->coldStart - jit->codePtr) < JIT_MAX_BLOCK_WORDS ||
 	    (size_t) (jit->codeEnd - jit->coldPtr) < JIT_MAX_BLOCK_WORDS) {
 #ifdef JITDBG
@@ -2777,37 +2792,30 @@ static struct ARMJitBlock* _compile(struct ARMJit* jit, struct ARMCore* cpu, uin
 	memset(block, 0, sizeof(*block));
 	block->guestAddress = address;
 	block->thumb = thumb;
-	block->ram = _ramOffset(address) >= 0;
+	block->ram = ramStart >= 0;
 	block->hostCode = (const uint8_t*) cpu->memory.activeRegion + offset;
 
 	maxInsns = _splitPoint(jit, block->hostCode, address, thumb, maxInsns);
-	if (block->ram) {
-		int32_t ramStart = _ramOffset(address);
+	if (block->ram && maxInsns) {
 		unsigned firstPage = (unsigned) ramStart >> ARM_JIT_PAGE_SHIFT;
-		if (firstPage < ARM_JIT_RAM_PAGES && jit->pageInvals[firstPage] >= JIT_SMC_PAGE_LIMIT) {
-			jit->stepping = JIT_STEP_LIMIT;
-			return NULL;
-		}
-		if (maxInsns) {
-			unsigned lastPage = (unsigned) (ramStart + maxInsns * width + 2 * width - 1) >> ARM_JIT_PAGE_SHIFT;
-			unsigned p;
-			for (p = firstPage + 1; p <= lastPage && p < ARM_JIT_RAM_PAGES; ++p) {
-				if (jit->pageInvals[p] >= JIT_SMC_PAGE_LIMIT) {
-					uint32_t pageByteStart = p << ARM_JIT_PAGE_SHIFT;
-					if (pageByteStart <= (uint32_t) ramStart + 2 * width) {
-						jit->stepping = JIT_STEP_LIMIT;
-						return NULL;
-					}
-					unsigned trimmed = (pageByteStart - (uint32_t) ramStart - 2 * width) / width;
-					if (!trimmed) {
-						jit->stepping = JIT_STEP_LIMIT;
-						return NULL;
-					}
-					if (trimmed < maxInsns) {
-						maxInsns = trimmed;
-					}
-					break;
+		unsigned lastPage = (unsigned) (ramStart + maxInsns * width + 2 * width - 1) >> ARM_JIT_PAGE_SHIFT;
+		unsigned p;
+		for (p = firstPage + 1; p <= lastPage && p < ARM_JIT_RAM_PAGES; ++p) {
+			if (jit->pageInvals[p] >= JIT_SMC_PAGE_LIMIT) {
+				uint32_t pageByteStart = p << ARM_JIT_PAGE_SHIFT;
+				if (pageByteStart <= (uint32_t) ramStart + 2 * width) {
+					jit->smcBurst = true;
+					return NULL;
 				}
+				unsigned trimmed = (pageByteStart - (uint32_t) ramStart - 2 * width) / width;
+				if (!trimmed) {
+					jit->smcBurst = true;
+					return NULL;
+				}
+				if (trimmed < maxInsns) {
+					maxInsns = trimmed;
+				}
+				break;
 			}
 		}
 	}
@@ -3215,7 +3223,7 @@ void ARMJitInvalidateWrite(struct ARMCore* cpu, unsigned offset) {
 				cpu->jitExitRequest = 1;
 			}
 			++jit->stats.invalidations;
-			if (jit->pageInvals[page] < 0xFFFF) {
+			if (jit->pageInvals[page] < JIT_SMC_PAGE_LIMIT) {
 				++jit->pageInvals[page];
 				jit->smcDirty = true;
 			}
@@ -3253,6 +3261,7 @@ void ARMJitInvalidateRange(struct ARMCore* cpu, unsigned startOffset, unsigned e
 		}
 		struct ARMJitPageLink** linkp = &jit->pageHead[page];
 		bool live = false;
+		bool hit = false;
 		while (*linkp) {
 			struct ARMJitPageLink* link = *linkp;
 			struct ARMJitBlock* block = link->block;
@@ -3264,6 +3273,7 @@ void ARMJitInvalidateRange(struct ARMCore* cpu, unsigned startOffset, unsigned e
 					cpu->jitExitRequest = 1;
 				}
 				++jit->stats.invalidations;
+				hit = true;
 			}
 			if (block->dead) {
 				*linkp = link->next;
@@ -3273,6 +3283,10 @@ void ARMJitInvalidateRange(struct ARMCore* cpu, unsigned startOffset, unsigned e
 			linkp = &link->next;
 		}
 		jit->pages[page] = live;
+		if (hit && jit->pageInvals[page] < JIT_SMC_PAGE_LIMIT) {
+			++jit->pageInvals[page];
+			jit->smcDirty = true;
+		}
 	}
 }
 
@@ -3310,9 +3324,37 @@ void ARMJitRunLoop(struct ARMCore* cpu) {
 	}
 	if (jit->lastFrameCounter != gba->video.frameCounter) {
 		jit->lastFrameCounter = gba->video.frameCounter;
-		if (jit->smcDirty) {
-			memset(jit->pageInvals, 0, sizeof(jit->pageInvals));
-			jit->smcDirty = false;
+		if (jit->smcDirty && ++jit->smcDecayFrames >= JIT_SMC_DECAY_FRAMES) {
+			jit->smcDecayFrames = 0;
+			bool reprobe = false;
+			if (++jit->smcReprobeTicks >= (JIT_SMC_REPROBE_FRAMES / JIT_SMC_DECAY_FRAMES)) {
+				jit->smcReprobeTicks = 0;
+				reprobe = true;
+			}
+			bool any = false;
+			unsigned p;
+			for (p = 0; p < ARM_JIT_RAM_PAGES; ++p) {
+				uint8_t v = jit->pageInvals[p];
+				if (!v) {
+					continue;
+				}
+				if (v >= JIT_SMC_PAGE_LIMIT) {
+					if (reprobe) {
+						jit->pageInvals[p] = JIT_SMC_PAGE_LIMIT - 1;
+					}
+					any = true;
+				} else {
+					v >>= 1;
+					jit->pageInvals[p] = v;
+					if (v) {
+						any = true;
+					}
+				}
+			}
+			jit->smcDirty = any;
+			if (!any) {
+				jit->smcReprobeTicks = 0;
+			}
 		}
 	}
 	while (cpu->cycles < cpu->nextEvent) {
@@ -3346,6 +3388,25 @@ void ARMJitRunLoop(struct ARMCore* cpu) {
 		struct ARMJitBlock* block = _lookup(jit, address, thumb);
 		if (!block && !jit->stepping) {
 			block = _compile(jit, cpu, address, thumb);
+		}
+		if (jit->smcBurst) {
+			jit->smcBurst = false;
+			cpu->jitLastSlot = NULL;
+			do {
+				jit->stats.interpretedSteps += ARMStepBurst(cpu, JIT_SMC_BURST_STEPS);
+				if (cpu->cycles >= cpu->nextEvent) {
+					break;
+				}
+				bool t = cpu->executionMode == MODE_THUMB;
+				uint32_t pc = cpu->gprs[ARM_PC] - (t ? WORD_SIZE_THUMB : WORD_SIZE_ARM);
+				int32_t ro = _ramOffset(pc);
+				unsigned pg = (unsigned) ro >> ARM_JIT_PAGE_SHIFT;
+				if (ro < 0 || pg >= ARM_JIT_RAM_PAGES || jit->pageInvals[pg] < JIT_SMC_PAGE_LIMIT) {
+					jit->stepping = 16;
+					break;
+				}
+			} while (true);
+			continue;
 		}
 		if (!block) {
 			if (!jit->stepping) {

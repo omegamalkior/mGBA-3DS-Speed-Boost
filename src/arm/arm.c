@@ -252,6 +252,24 @@ void ARMStepOne(struct ARMCore* cpu) {
 	}
 }
 
+unsigned ARMStepBurst(struct ARMCore* cpu, unsigned maxSteps) {
+	unsigned done = 0;
+	while (done < maxSteps && cpu->cycles < cpu->nextEvent) {
+		if (cpu->executionMode == MODE_THUMB) {
+			do {
+				ThumbStep(cpu);
+				++done;
+			} while (done < maxSteps && cpu->cycles < cpu->nextEvent && cpu->executionMode == MODE_THUMB);
+		} else {
+			do {
+				ARMStep(cpu);
+				++done;
+			} while (done < maxSteps && cpu->cycles < cpu->nextEvent && cpu->executionMode == MODE_ARM);
+		}
+	}
+	return done;
+}
+
 void ARMRunLoop(struct ARMCore* cpu) {
 	if (cpu->jit && ARMJitIsEnabled(cpu)) {
 		ARMJitRunLoop(cpu);
