@@ -669,12 +669,18 @@ static void _prepareForFrame(struct mGUIRunner* runner) {
 }
 
 static void _drawFrame(struct mGUIRunner* runner, bool faded) {
-	UNUSED(runner);
 	C3D_Tex* tex = &outputTexture[activeOutputTexture];
+	unsigned corew, coreh;
+	runner->core->currentVideoSize(runner->core, &corew, &coreh);
+	if (coreh < 1) {
+		coreh = 1;
+	} else if (coreh > 224) {
+		coreh = 224;
+	}
 
-	GSPGPU_FlushDataCache(outputBuffer, 256 * GBA_VIDEO_VERTICAL_PIXELS * 2);
+	GSPGPU_FlushDataCache(outputBuffer, 256 * coreh * sizeof(mColor));
 	C3D_SyncDisplayTransfer(
-			(u32*) outputBuffer, GX_BUFFER_DIM(256, GBA_VIDEO_VERTICAL_PIXELS),
+			(u32*) outputBuffer, GX_BUFFER_DIM(256, coreh),
 			tex->data, GX_BUFFER_DIM(256, 256),
 			GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGB565) |
 				GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |
@@ -909,7 +915,8 @@ THREAD_ENTRY _core2Test(void* context) {
 int main(int argc, char* argv[]) {
 	char initialPath[PATH_MAX] = { 0 };
 	if (argc > 1) {
-		strncpy(initialPath, argv[1], sizeof(PATH_MAX));
+		strncpy(initialPath, argv[1], sizeof(initialPath) - 1);
+		initialPath[sizeof(initialPath) - 1] = '\0';
 	} else {
 		u8 hmac[0x20];
 		memset(hmac, 0, sizeof(hmac));
