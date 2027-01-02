@@ -3135,9 +3135,18 @@ void ARMJitDeinit(struct ARMCore* cpu) {
 	_freeJit(jit);
 }
 
+static void _resetSmc(struct ARMJit* jit) {
+	memset(jit->pageInvals, 0, sizeof(jit->pageInvals));
+	jit->smcDecayFrames = 0;
+	jit->smcReprobeTicks = 0;
+	jit->smcDirty = false;
+	jit->smcBurst = false;
+}
+
 void ARMJitSetEnabled(struct ARMCore* cpu, bool enabled) {
 	if (cpu->jit) {
 		cpu->jit->enabled = enabled;
+		_resetSmc(cpu->jit);
 		_flush(cpu->jit, cpu);
 		cpu->jitCodePages = enabled ? cpu->jit->pages : NULL;
 	}
@@ -3149,6 +3158,7 @@ bool ARMJitIsEnabled(struct ARMCore* cpu) {
 
 void ARMJitFlush(struct ARMCore* cpu) {
 	if (cpu->jit) {
+		_resetSmc(cpu->jit);
 		_flush(cpu->jit, cpu);
 	}
 }
